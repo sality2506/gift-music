@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="referrer" content="no-referrer">
+<title>Gift Music</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f5f4;--card:#fff;--ink:#16211d;--mute:#5b6a64;--line:#d5dcd9;--go:#0b6e4f;--goink:#fff;--bad:#b3261e;--warm:#9a5b00}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1613;--card:#18211d;--ink:#e9f0ec;--mute:#9baca4;--line:#2d3a34;--go:#5fd3a5;--goink:#06251a;--bad:#ff9a91;--warm:#f0b866}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,system-ui,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom))}
+main{max-width:560px;margin:auto;display:grid;gap:16px}
+h1{font-size:22px;margin:4px 0 0}h2{font-size:17px;margin:0}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;display:grid;gap:12px}
+section>*,.song>*{min-width:0}
+label{display:grid;gap:4px;font-size:14px;color:var(--mute)}
+input,select,button{font:inherit;color:inherit;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--bg);padding:8px 12px;width:100%;min-width:0}
+button{font-weight:600;cursor:pointer;width:auto}
+button.go{background:var(--go);color:var(--goink);border-color:var(--go);width:100%}
+:focus-visible{outline:2px solid var(--go);outline-offset:2px}
+.row{display:flex;gap:8px}.row>*{flex:1}
+p{margin:0}.hint{font-size:14px;color:var(--mute)}
+#status{font-weight:600}#status.ok{color:var(--go)}#status.bad{color:var(--bad)}#status.wait{color:var(--warm)}
+ul{list-style:none;margin:0;padding:0;display:grid}
+.song{border-top:1px solid var(--line);padding:12px 0;display:grid;gap:8px}
+.song b,#now{overflow-wrap:anywhere}
+.song .row button{flex:0 0 auto}
+#log{font-size:14px;gap:6px;max-height:260px;overflow:auto}
+#log li{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1>Gift Music</h1>
+
+<section>
+  <label>TikTok username (the live to listen to)
+    <input id="user" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="yourname"></label>
+  <label>Euler Stream API key (saved only on this phone)
+    <input id="key" type="password" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+  <button id="start" class="go">Start</button>
+  <p id="status" role="status">Stopped</p>
+</section>
+
+<section>
+  <h2>Now playing</h2>
+  <p id="now">Nothing</p>
+  <div class="row"><button id="skip">Skip</button><button id="clear">Stop and clear</button></div>
+  <label>Longest play time per gift (seconds)
+    <input id="secs" type="number" inputmode="numeric" min="1" max="600"></label>
+</section>
+
+<section>
+  <h2>Songs</h2>
+  <button id="add">Add songs</button>
+  <input id="files" type="file" accept="audio/*,.mp3,.m4a,.wav" multiple hidden>
+  <p id="empty" class="hint">No songs yet. Add an MP3, then choose which gift plays it.</p>
+  <ul id="songs"></ul>
+</section>
+
+<section>
+  <h2>Test a gift</h2>
+  <div class="row"><input id="tname" aria-label="Gift name" list="gifts" placeholder="Rose"><input id="tcoins" aria-label="Coins" type="number" inputmode="numeric" min="0" placeholder="Coins"></div>
+  <button id="test">Send test gift</button>
+  <h2>Activity</h2>
+  <ul id="log"></ul>
+</section>
+<datalist id="gifts"></datalist>
+</main>
+<audio id="player" playsinline></audio>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} }
+};
+const clean = s => String(s ?? "").normalize("NFC").toLowerCase().trim().replace(/\s+/g, " ");
+
+function log(text) {
+  const li = document.createElement("li");
+  li.textContent = new Date().toLocaleTimeString([], {hour12: false}) + "  " + text;
+  $("log").prepend(li);
+  while ($("log").children.length > 100) $("log").lastChild.remove();
+}
+function status(text, kind = "") { $("status").textContent = text; $("status").className = kind; }
+
+/* ---------- songs: kept in this browser with IndexedDB ---------- */
+let songs = [];   // {id, file, type, data, when: "gift"|"coins"|"any", value}
+const dbReady = new Promise((ok, no) => {
+  const r = indexedDB.open("gift-music", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("songs", {keyPath: "id", autoIncrement: true});
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => no(r.error);
+});
+async function db(mode, work) {
+  const d = await dbReady;
+  return new Promise((ok, no) => {
+    const tx = d.transaction("songs", mode), req = work(tx.objectStore("songs"));
+    tx.oncomplete = () => ok(req.result);
+    tx.onerror = tx.onabort = () => no(tx.error);
+  });
+}
+
+function guessRule(file) {      // Rose.mp3, 100+.mp3, default.mp3
+  const base = file.replace(/\.[^.]+$/, "").trim(), m = base.match(/^(\d+)\+$/);
+  if (m) return {when: "coins", value: m[1]};
+  if (clean(base) === "default") return {when: "any", value: ""};
+  return {when: "gift", value: base};
+}
+
+function findSong(name, coins) {
+  const pick = list => list[Math.floor(Math.random() * list.length)];
+  const byName = songs.filter(s => s.when === "gift" && clean(s.value) && clean(s.value) === clean(name));
+  if (byName.length) return pick(byName);
+  const levels = songs.filter(s => s.when === "coins" && +s.value > 0 && coins >= +s.value);
+  if (levels.length) {
+    const top = Math.max(...levels.map(s => +s.value));
+    return pick(levels.filter(s => +s.value === top));
+  }
+  return pick(songs.filter(s => s.when === "any"));
+}
+
+function drawSongs() {
+  $("empty").hidden = songs.length > 0;
+  $("songs").replaceChildren(...songs.map(s => {
+    const li = document.createElement("li"); li.className = "song";
+    const title = document.createElement("b"); title.textContent = s.file;
+    const rule = document.createElement("div"); rule.className = "row";
+    const when = document.createElement("select"); when.setAttribute("aria-label", "When to play " + s.file);
+    for (const [v, t] of [["gift", "Gift named"], ["coins", "Coins at least"], ["any", "Any other gift"]])
+      when.add(new Option(t, v, false, s.when === v));
+    const value = document.createElement("input"); value.setAttribute("aria-label", "Gift name or coins for " + s.file);
+    const shape = () => {
+      value.hidden = s.when === "any";
+      value.type = s.when === "coins" ? "number" : "text";
+      value.placeholder = s.when === "coins" ? "100" : "Rose";
+      if (s.when === "gift") value.setAttribute("list", "gifts"); else value.removeAttribute("list");
+      value.value = s.value;
+    };
+    const save = () => db("readwrite", o => o.put(s)).catch(e => log("Could not save: " + e));
+    when.onchange = () => { s.when = when.value; if (s.when === "coins" && !(+s.value > 0)) s.value = "100"; shape(); save(); };
+    value.onchange = () => { s.value = value.value.trim(); save(); };
+    shape(); rule.append(when, value);
+    const acts = document.createElement("div"); acts.className = "row";
+    const play = document.createElement("button"); play.textContent = "Play";
+    play.onclick = () => { unlock(); enqueue(s, "preview"); };
+    const del = document.createElement("button"); del.textContent = "Delete";
+    del.onclick = async () => {
+      if (!confirm("Delete " + s.file + " from this page?")) return;
+      await db("readwrite", o => o.delete(s.id)); songs = songs.filter(x => x !== s); drawSongs();
+    };
+    acts.append(play, del); li.append(title, rule, acts);
+    return li;
+  }));
+}
+
+$("add").onclick = () => $("files").click();
+$("files").onchange = async () => {
+  for (const f of [...$("files").files]) {
+    try {
+      const s = {file: f.name, type: f.type || "audio/mpeg", data: await f.arrayBuffer(), ...guessRule(f.name)};
+      s.id = await db("readwrite", o => o.add(s));
+      songs.push(s);
+    } catch (e) { log("Could not add " + f.name + ": " + e); }
+  }
+  $("files").value = ""; drawSongs();
+  navigator.storage?.persist?.().catch(() => {});
+};
+
+/* ---------- player: one song at a time ---------- */
+const player = $("player"), MAX_QUEUE = 10;
+let queue = [], playing = false, timer = 0, url = "", unlocked = false;
+
+function silence() {            // tiny silent WAV
+  const n = 800, b = new DataView(new ArrayBuffer(44 + n)), w = (o, s) => [...s].forEach((c, i) => b.setUint8(o + i, c.charCodeAt(0)));
+  w(0, "RIFF"); b.setUint32(4, 36 + n, true); w(8, "WAVEfmt "); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true);
+  b.setUint32(24, 8000, true); b.setUint32(28, 8000, true); b.setUint16(32, 1, true); b.setUint16(34, 8, true); w(36, "data"); b.setUint32(40, n, true);
+  for (let i = 0; i < n; i++) b.setUint8(44 + i, 128);
+  return URL.createObjectURL(new Blob([b.buffer], {type: "audio/wav"}));
+}
+function unlock() {             // Safari only allows sound after a tap; reuse the same player afterwards
+  if (unlocked || playing) return;
+  unlocked = true;
+  player.src = silence();
+  player.play().catch(() => { if (!playing) unlocked = false; });
+}
+function enqueue(song, why) {
+  if (queue.length >= MAX_QUEUE) return log("Queue full, skipped " + song.file);
+  queue.push([song, why]);
+  if (!playing) next();
+}
+async function next() {
+  clearTimeout(timer);
+  if (url) { URL.revokeObjectURL(url); url = ""; }
+  const item = queue.shift();
+  playing = !!item;
+  if (!item) { player.pause(); $("now").textContent = "Nothing"; return; }
+  const [song, why] = item;
+  $("now").textContent = `${song.file} (${why})` + (queue.length ? `, ${queue.length} waiting` : "");
+  url = URL.createObjectURL(new Blob([song.data], {type: song.type}));
+  const mine = url;
+  player.src = url;
+  timer = setTimeout(next, Math.max(1, +$("secs").value || 30) * 1000);
+  try { await player.play(); }
+  catch (e) {
+    if (mine !== url) return;   // skipped meanwhile
+    log(e.name === "NotAllowedError" ? "Sound is blocked: tap Start or Play once" : `Could not play ${song.file}: ${e.message}`);
+    next();
+  }
+}
+player.onended = () => { if (playing) next(); };
+$("skip").onclick = () => { if (playing) next(); };
+$("clear").onclick = () => { queue = []; if (playing) next(); };
+
+/* ---------- gifts ---------- */
+const seenGifts = new Set(["Rose", "TikTok", "Finger Heart", "Perfume", "Doughnut", "Hand Hearts", "Galaxy"]);
+function drawGifts() { $("gifts").replaceChildren(...[...seenGifts].map(g => new Option(g, g))); }
+function playGift(name, coins, from) {
+  if (!seenGifts.has(name)) { seenGifts.add(name); drawGifts(); }
+  const song = findSong(name, coins);
+  log(`${name} (${coins} coins) from ${from}: ` + (song ? song.file : "no song set"));
+  if (song) enqueue(song, name);
+}
+
+let combos = new Map();
+function onGift(d) {
+  const g = d.giftDetails || d.gift || {}, u = d.user || {};
+  const name = g.giftName || g.name || d.giftName || "Gift " + (d.giftId ?? "?");
+  const coins = +(g.diamondCount ?? d.diamondCount ?? 0);
+  // Gifts from before Start can arrive on connect: ignore them
+  const made = +(d.common?.createTime || 0);
+  if (made > 1e12 && made < startedAt - 60000) return;
+  // A combo sends many messages: play once per combo
+  if (+(g.giftType ?? g.type ?? d.giftType ?? 0) === 1) {
+    const now = Date.now();
+    for (const [k, t] of combos) if (now - t > 120000) combos.delete(k);
+    const group = String(d.groupId ?? "0"), hasGroup = group !== "0" && group !== "";
+    const key = [u.userId || u.id || u.uniqueId || "", d.giftId ?? name, group].join("|");
+    const seen = combos.has(key);
+    if (+(d.repeatEnd ?? 0) && !hasGroup) combos.delete(key); else combos.set(key, now);
+    if (seen) return;
+  }
+  playGift(name, coins, u.nickname || u.uniqueId || "someone");
+}
+function onMessage(raw) {
+  let m; try { m = JSON.parse(raw); } catch { return; }
+  for (const x of Array.isArray(m.messages) ? m.messages : [m])
+    if (x && /^(WebcastGiftMessage|gift)$/i.test(x.type || "")) onGift(x.data || x);
+}
+
+/* ---------- connection ---------- */
+let ws = null, running = false, retry = 0, fails = 0, startedAt = 0, lock = null;
+const WAIT = {4005: ["The live ended. Checking again", 60], 4404: ["Not live yet. Start the live; checking again", 30],
+  4429: ["Too many connections. Trying again", 60], 4006: ["Reconnecting", 5], 4555: ["Reconnecting", 5]};
+const FATAL = {4401: "The API key is wrong", 4403: "This API key cannot open this live", 4400: "Check the username and API key"};
+
+function connect() {
+  clearTimeout(retry);
+  const q = new URLSearchParams({uniqueId: $("user").value.trim().replace(/^@/, ""), apiKey: $("key").value.trim()});
+  status("Connecting...", "wait");
+  const s = ws = new WebSocket("wss://ws.eulerstream.com?" + q);
+  s.onmessage = e => {
+    if (s !== ws) return;
+    fails = 0; status("Connected. Waiting for gifts", "ok"); onMessage(e.data);
+  };
+  s.onclose = e => {
+    if (s !== ws || !running) return;
+    if (FATAL[e.code]) { log(`${FATAL[e.code]} (${e.code})`); stop(FATAL[e.code], "bad"); return; }
+    const [why, sec] = WAIT[e.code] || [`Connection lost (${e.code}). Trying again`, Math.min(60, 5 * 2 ** fails++)];
+    status(`${why} in ${sec}s`, "wait"); log(why + ` in ${sec}s`);
+    retry = setTimeout(connect, sec * 1000);
+  };
+}
+async function keepAwake() {
+  try { if (running && document.visibilityState === "visible") lock = await navigator.wakeLock.request("screen"); } catch {}
+}
+function stop(text = "Stopped", kind = "") {
+  running = false; clearTimeout(retry);
+  const s = ws; ws = null; s?.close();
+  lock?.release().catch(() => {}); lock = null;
+  $("start").textContent = "Start"; status(text, kind);
+}
+$("start").onclick = () => {
+  if (running) return stop();
+  if (!$("user").value.trim() || !$("key").value.trim()) return status("Enter the username and API key first", "bad");
+  unlock();
+  store.set("user", $("user").value.trim()); store.set("key", $("key").value.trim());
+  running = true; fails = 0; startedAt = Date.now(); $("start").textContent = "Stop";
+  keepAwake(); connect();
+};
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !running) return;
+  keepAwake();
+  if (!ws || ws.readyState > 1) connect();
+});
+$("test").onclick = () => { unlock(); playGift($("tname").value.trim() || "Rose", +$("tcoins").value || 0, "test"); };
+
+/* ---------- load ---------- */
+$("user").value = store.get("user", ""); $("key").value = store.get("key", ""); $("secs").value = store.get("secs", "30");
+$("secs").onchange = () => store.set("secs", $("secs").value);
+drawGifts();
+db("readonly", o => o.getAll()).then(r => { songs = r; drawSongs(); }, e => log("Saved songs unavailable (private tab?): " + e));
+</script>
+</body>
+</html>
