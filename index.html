@@ -57,6 +57,7 @@ ul{list-style:none;margin:0;padding:0;display:grid}
   <button id="add">Add songs</button>
   <input id="files" type="file" accept="audio/*,.mp3,.m4a,.wav" multiple hidden>
   <p id="empty" class="hint">No songs yet. Add an MP3, then choose which gift plays it.</p>
+  <p><a id="convert" href="convert.html">Convert a video to MP3</a></p>
   <ul id="songs"></ul>
 </section>
 
@@ -297,6 +298,7 @@ document.addEventListener("visibilitychange", () => {
   keepAwake();
   if (!ws || ws.readyState > 1) connect();
 });
+$("convert").onclick = () => !running || confirm("Leaving this page stops the gift music. Continue?");
 $("test").onclick = () => { unlock(); playGift($("tname").value.trim() || "Rose", +$("tcoins").value || 0, "test"); };
 
 /* ---------- load ---------- */
